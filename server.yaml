@@ -4,24 +4,8 @@ repository: "https://github.com/yourusername/kali-mcp-server"
 readme: |
   # Kali Linux MCP Server
   
-  Provides access to Kali Linux penetration testing tools through Claude Desktop.
-  
-  ## Tools Available:
-  - **nmap_scan**: Network discovery and port scanning
-  - **nikto_scan**: Web server vulnerability scanning
-  - **whatweb_scan**: Web technology fingerprinting
-  - **run_custom_command**: Execute custom Kali Linux commands
-  - **cleanup_kali_container**: Remove Kali container when done
-  
-  ## Security Notice:
-  This server is designed for authorized security testing only. Always ensure you have 
-  explicit permission before scanning or testing any systems.
-  
-  ## Requirements:
-  - Docker engine running on host
-  - Access to docker.sock
-  
-  The server automatically pulls and manages a Kali Linux container with security tools installed.
+  Security testing tools for authorized penetration testing.
+  Runs as root with necessary privileges for network tools.
 
 image:
   dockerfile: Dockerfile
@@ -31,9 +15,15 @@ image:
 command:
   transport: stdio
 
-volumes:
-  - /var/run/docker.sock:/var/run/docker.sock:rw
+# Run as privileged container with root user
+privileged: true
+user: "root"
 
+# Use host network for scanning
+network_mode: host
+
+# Ensure necessary capabilities
 capabilities:
   - NET_ADMIN
   - NET_RAW
+  - SYS_ADMIN

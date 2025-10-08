@@ -4,12 +4,11 @@ Kali Linux MCP Server
 Provides security testing tools through a containerized Kali Linux environment
 """
 
-import asyncio
-import json
-import logging
-from typing import Any
-from fastmcp import FastMCP
 import subprocess
+import logging
+import os
+import socket
+from typing import Any
 
 # Configure logging to stderr (required for MCP)
 logging.basicConfig(
@@ -19,97 +18,38 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Import FastMCP AFTER logging setup
+from fastmcp import FastMCP
+
 # Initialize FastMCP server
 mcp = FastMCP(
     name="kali-security-tools",
     instructions="""
     This MCP server provides access to Kali Linux security testing tools.
-    It runs commands in an isolated Kali Linux container for safe penetration testing.
+    All tools run directly in this container with proper isolation.
     
     Available tools include:
     - nmap: Network discovery and security auditing
     - nikto: Web server scanner
-    - sqlmap: SQL injection testing
     - whatweb: Web technology fingerprinting
-    - dirbuster: Directory/file enumeration
+    - Custom commands: Execute any Kali Linux tool
     
     IMPORTANT: Only use these tools on systems you own or have explicit permission to test.
     """
 )
 
-# Kali container configuration
-KALI_IMAGE = "kalilinux/kali-rolling"
-KALI_CONTAINER_NAME = "kali-mcp-instance"
 
-
-def ensure_kali_container() -> str:
-    """Ensure Kali container is running and return container ID"""
+def run_command(command: list[str], timeout: int = 300) -> dict[str, Any]:
+    """Execute a command directly in this container"""
     try:
-        # Check if container already exists and is running
+        logger.info(f"Executing command: {' '.join(command)}")
+        
         result = subprocess.run(
-            ["docker", "ps", "-q", "-f", f"name={KALI_CONTAINER_NAME}"],
-            capture_output=True,
-            text=True
-        )
-        
-        if result.stdout.strip():
-            logger.info(f"Kali container {KALI_CONTAINER_NAME} is already running")
-            return result.stdout.strip()
-        
-        # Check if container exists but is stopped
-        result = subprocess.run(
-            ["docker", "ps", "-a", "-q", "-f", f"name={KALI_CONTAINER_NAME}"],
-            capture_output=True,
-            text=True
-        )
-        
-        if result.stdout.strip():
-            logger.info(f"Starting existing container {KALI_CONTAINER_NAME}")
-            subprocess.run(["docker", "start", KALI_CONTAINER_NAME], check=True)
-            return result.stdout.strip()
-        
-        # Create new container
-        logger.info(f"Creating new Kali container {KALI_CONTAINER_NAME}")
-        result = subprocess.run([
-            "docker", "run", "-d",
-            "--name", KALI_CONTAINER_NAME,
-            "--cap-add", "NET_ADMIN",
-            "--cap-add", "NET_RAW",
-            KALI_IMAGE,
-            "tail", "-f", "/dev/null"
-        ], capture_output=True, text=True, check=True)
-        
-        container_id = result.stdout.strip()
-        
-        # Install essential tools
-        logger.info("Installing Kali Linux headless tools...")
-        subprocess.run([
-            "docker", "exec", container_id,
-            "bash", "-c",
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y kali-linux-headless"
-        ], check=True)
-        
-        logger.info("Kali container setup complete")
-        return container_id
-        
-    except subprocess.CalledProcessError as e:
-        logger.error(f"Failed to setup Kali container: {e}")
-        raise
-
-
-def run_in_kali(command: list[str], timeout: int = 300) -> dict[str, Any]:
-    """Execute a command in the Kali container"""
-    try:
-        container_id = ensure_kali_container()
-        
-        logger.info(f"Executing in Kali: {' '.join(command)}")
-        
-        # Execute command in container
-        result = subprocess.run(
-            ["docker", "exec", container_id] + command,
+            command,
             capture_output=True,
             text=True,
-            timeout=timeout
+            timeout=timeout,
+            cwd="/tmp"  # Use /tmp as working directory
         )
         
         return {
@@ -120,16 +60,66 @@ def run_in_kali(command: list[str], timeout: int = 300) -> dict[str, Any]:
         }
         
     except subprocess.TimeoutExpired:
+        logger.error(f"Command timed out after {timeout} seconds")
         return {
             "success": False,
-            "error": f"Command timed out after {timeout} seconds"
+            "error": f"Command timed out after {timeout} seconds",
+            "stdout": "",
+            "stderr": ""
         }
     except Exception as e:
         logger.error(f"Error executing command: {e}")
         return {
             "success": False,
-            "error": str(e)
+            "error": str(e),
+            "stdout": "",
+            "stderr": ""
         }
+
+
+def check_privileges() -> dict:
+    """Check if we're running with necessary privileges"""
+    is_root = os.geteuid() == 0
+    return {
+        "is_root": is_root,
+        "uid": os.geteuid(),
+        "gid": os.getegid()
+    }
+
+
+@mcp.tool()
+def check_container_permissions() -> str:
+    """
+    Check if the container is running with necessary privileges for security tools.
+    
+    Returns:
+        Privilege information
+    """
+    
+    privs = check_privileges()
+    
+    output = "🔍 Container Privilege Check:\n\n"
+    output += f"Running as root: {'✅ YES' if privs['is_root'] else '❌ NO'}\n"
+    output += f"User ID (UID): {privs['uid']}\n"
+    output += f"Group ID (GID): {privs['gid']}\n\n"
+    
+    if not privs['is_root']:
+        output += "⚠️ WARNING: Not running as root. Some tools may not work properly.\n"
+        output += "Network scanning tools like nmap require root privileges.\n"
+    else:
+        output += "✅ Container has root privileges - all tools should work correctly.\n"
+    
+    # Also check if nmap is available
+    result = run_command(["which", "nmap"], timeout=5)
+    if result["success"]:
+        output += f"\n📍 Nmap location: {result['stdout'].strip()}\n"
+    
+    # Check network capabilities
+    result = run_command(["ip", "addr"], timeout=5)
+    if result["success"]:
+        output += f"\n🌐 Network interfaces available\n"
+    
+    return output
 
 
 @mcp.tool()
@@ -152,27 +142,35 @@ def nmap_scan(
     IMPORTANT: Only scan systems you own or have permission to test!
     """
     
+    # Check if we're root
+    if os.geteuid() != 0:
+        return "❌ Error: nmap requires root privileges. Container must run as root user."
+    
     # Build nmap command based on scan type
     scan_commands = {
-        "basic": ["nmap", "-sn", target],  # Ping scan
-        "quick": ["nmap", "-T4", "-F", target],  # Fast scan
-        "full": ["nmap", "-p-", target],  # All ports
-        "version": ["nmap", "-sV", target],  # Service version detection
-        "os": ["nmap", "-O", target]  # OS detection
+        "basic": ["nmap", "-Pn", target],  # Skip ping, basic scan
+        "quick": ["nmap", "-Pn", "-T4", "-F", target],  # Fast scan
+        "full": ["nmap", "-Pn", "-p-", target],  # All ports
+        "version": ["nmap", "-Pn", "-sV", target],  # Service version detection
+        "os": ["nmap", "-Pn", "-O", target]  # OS detection
     }
     
-    command = scan_commands.get(scan_type, ["nmap", target])
+    command = scan_commands.get(scan_type, ["nmap", "-Pn", target])
     
     # Add custom ports if specified
-    if ports and scan_type not in ["basic"]:
-        command = ["nmap", "-p", ports, target]
+    if ports:
+        command = ["nmap", "-Pn", "-p", ports, target]
     
-    result = run_in_kali(command, timeout=600)
+    result = run_command(command, timeout=600)
     
     if result["success"]:
-        return f"✅ Nmap scan completed:\n\n{result['stdout']}"
+        output = f"✅ Nmap scan completed successfully!\n\n{result['stdout']}"
+        if result['stderr']:
+            output += f"\n\nWarnings/Notes:\n{result['stderr']}"
+        return output
     else:
-        return f"❌ Nmap scan failed:\n{result.get('error') or result['stderr']}"
+        error_msg = result.get('error') or result.get('stderr', 'Unknown error')
+        return f"❌ Nmap scan failed:\n{error_msg}\n\nStdout:\n{result.get('stdout', 'No output')}"
 
 
 @mcp.tool()
@@ -195,12 +193,13 @@ def nikto_scan(target: str, port: int = 80, ssl: bool = False) -> str:
     if ssl:
         command.append("-ssl")
     
-    result = run_in_kali(command, timeout=900)
+    result = run_command(command, timeout=900)
     
     if result["success"]:
         return f"✅ Nikto scan completed:\n\n{result['stdout']}"
     else:
-        return f"❌ Nikto scan failed:\n{result.get('error') or result['stderr']}"
+        error_msg = result.get('error') or result.get('stderr', 'Unknown error')
+        return f"❌ Nikto scan failed:\n{error_msg}"
 
 
 @mcp.tool()
@@ -217,12 +216,54 @@ def whatweb_scan(target: str, aggression: int = 1) -> str:
     """
     
     command = ["whatweb", f"--aggression={aggression}", target]
-    result = run_in_kali(command, timeout=300)
+    result = run_command(command, timeout=300)
     
     if result["success"]:
         return f"✅ WhatWeb scan completed:\n\n{result['stdout']}"
     else:
-        return f"❌ WhatWeb scan failed:\n{result.get('error') or result['stderr']}"
+        error_msg = result.get('error') or result.get('stderr', 'Unknown error')
+        return f"❌ WhatWeb scan failed:\n{error_msg}"
+
+
+@mcp.tool()
+def simple_port_scan(target: str, ports: str = "80,443,8080,22,21,25,3306") -> str:
+    """
+    Simple TCP port scanner that doesn't require special privileges.
+    
+    Args:
+        target: Target IP address or hostname
+        ports: Comma-separated list of ports (default: common ports)
+    
+    Returns:
+        List of open ports
+    """
+    
+    open_ports = []
+    closed_ports = []
+    
+    port_list = [int(p.strip()) for p in ports.split(',')]
+    
+    for port in port_list:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(2)
+            result = sock.connect_ex((target, port))
+            sock.close()
+            
+            if result == 0:
+                open_ports.append(port)
+            else:
+                closed_ports.append(port)
+        except Exception as e:
+            closed_ports.append(port)
+    
+    output = f"✅ Port scan completed for {target}\n\n"
+    output += f"Open ports ({len(open_ports)}):\n"
+    output += ", ".join(str(p) for p in open_ports) if open_ports else "None found"
+    output += f"\n\nClosed/filtered ports ({len(closed_ports)}):\n"
+    output += ", ".join(str(p) for p in closed_ports)
+    
+    return output
 
 
 @mcp.tool()
@@ -240,39 +281,43 @@ def run_custom_command(command: str, timeout: int = 300) -> str:
     WARNING: Be careful with this tool - it executes arbitrary commands!
     """
     
-    result = run_in_kali(["bash", "-c", command], timeout=timeout)
+    result = run_command(["bash", "-c", command], timeout=timeout)
     
     if result["success"]:
-        return f"✅ Command executed:\n\n{result['stdout']}"
+        output = f"✅ Command executed successfully:\n\n{result['stdout']}"
+        if result['stderr']:
+            output += f"\n\nStderr:\n{result['stderr']}"
+        return output
     else:
-        return f"❌ Command failed:\n{result.get('error') or result['stderr']}"
+        error_msg = result.get('error') or result.get('stderr', 'Unknown error')
+        return f"❌ Command failed:\n{error_msg}\n\nStdout:\n{result.get('stdout', 'No output')}"
 
 
 @mcp.tool()
-def cleanup_kali_container() -> str:
+def list_available_tools() -> str:
     """
-    Stop and remove the Kali Linux container.
+    List security tools available in this Kali Linux container.
     
     Returns:
-        Cleanup status
+        List of installed Kali Linux tools
     """
     
-    try:
-        subprocess.run(
-            ["docker", "stop", KALI_CONTAINER_NAME],
-            capture_output=True,
-            check=True
-        )
-        subprocess.run(
-            ["docker", "rm", KALI_CONTAINER_NAME],
-            capture_output=True,
-            check=True
-        )
-        return f"✅ Kali container {KALI_CONTAINER_NAME} stopped and removed"
-    except subprocess.CalledProcessError as e:
-        return f"❌ Failed to cleanup container: {e}"
+    result = run_command(["dpkg", "-l"], timeout=30)
+    
+    if result["success"]:
+        # Filter for kali packages
+        lines = result['stdout'].split('\n')
+        kali_tools = [line for line in lines if 'kali' in line.lower()]
+        
+        return f"✅ Found {len(kali_tools)} Kali packages installed:\n\n" + '\n'.join(kali_tools[:50])
+    else:
+        return "❌ Failed to list tools"
 
 
 if __name__ == "__main__":
+    logger.info("Starting Kali Linux MCP Server...")
+    logger.info(f"Running as UID: {os.geteuid()}")
+    logger.info("Security tools are ready for use")
+    
     # Run the MCP server
     mcp.run(transport="stdio")
