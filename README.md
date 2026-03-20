@@ -2,17 +2,17 @@
 
 ## **High-Level Summary**
 
-This guide shows you how to build a custom MCP (Model Context Protocol) server that gives Claude Desktop access to Kali Linux penetration testing tools via the Docker MCP catalog and gateway features. The architecture runs the MCP server locally on your Mac, which spawns and controls a privileged Kali Linux Docker container for security testing.
+This guide shows you how to build a custom MCP (Model Context Protocol) server that gives Claude Desktop access to Kali Linux penetration testing tools via the Docker MCP catalog and gateway features. The architecture runs the MCP server locally on your Windows, which spawns and controls a privileged Kali Linux Docker container for security testing.
 
 **What you'll build:**
-- A Python MCP server running on your Mac
+- A Python MCP server running on your Windows
 - A privileged Kali Linux container with security tools
 - Integration with Claude Desktop for AI-powered security testing via Docker's built-in MCP catalog and gateway
 - Tools like nmap, nikto, whatweb, and custom command execution
 
 **Architecture:**
 ```
-Your Mac
+Your Windows
   ├─ Python MCP Server (local, manages everything)
   │   └─ Controls via Docker CLI
   └─ Kali Linux Container (privileged, with security tools)
@@ -54,7 +54,7 @@ If you grant persistent authorization (not "allow once") to the Kali MCP server 
 ## **Prerequisites**
 
 ### **System Requirements:**
-- **macOS** (tested on Apple Silicon)
+- **Windows** (tested on Windows 10)
 - **Docker Desktop 4.47+** installed and running
 - **Python 3.13+** 
 - **Claude Desktop** app installed
@@ -87,10 +87,10 @@ mkdir -p ~/kali-mcp-server
 cd ~/kali-mcp-server
 
 # Create Python virtual environment
-python3 -m venv venv
+python -m venv venv
 
 # Activate virtual environment
-source venv/bin/activate
+venv\Scripts\activate
 
 # Install MCP dependencies
 pip install mcp fastmcp
@@ -110,16 +110,16 @@ nano server.py
 
 Paste this complete server code:
 
-```python
-#!/usr/bin/env python3
-"""
+```"""
 Kali Linux MCP Server
-Runs on macOS host and controls a privileged Kali Linux Docker container
+Runs on Windows host (with Docker Desktop) and controls a privileged Kali Linux Docker container
 """
 
 import subprocess
 import logging
 import os
+import sys
+import platform
 from typing import Any
 from fastmcp import FastMCP
 
@@ -130,6 +130,50 @@ logging.basicConfig(
     handlers=[logging.StreamHandler()]
 )
 logger = logging.getLogger(__name__)
+
+
+def sanitize_output(text: str) -> str:
+    """Sanitize output for safe MCP transport without mutating user-visible text."""
+    if not text:
+        return ""
+
+    # Drop null bytes and non-printable control chars (except common whitespace)
+    cleaned = text.replace("\x00", "")
+    return "".join(
+        ch if ch in ("\n", "\r", "\t") or ord(ch) >= 32 else " "
+        for ch in cleaned
+    )
+
+
+def docker_daemon_ready() -> tuple[bool, str]:
+    """Check whether Docker CLI and daemon are available."""
+    try:
+        result = subprocess.run(
+            ["docker", "info"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if result.returncode == 0:
+            return True, "Docker daemon is running"
+
+        detail = (result.stderr or result.stdout or "Docker daemon unavailable").strip()
+        return False, f"Docker daemon unavailable: {sanitize_output(detail)}"
+    except FileNotFoundError:
+        return False, "Docker CLI not found in PATH. Install Docker Desktop and restart terminal."
+    except subprocess.TimeoutExpired:
+        return False, "Docker command timed out. Start Docker Desktop and wait until it is ready."
+    except Exception as e:
+        return False, f"Docker check failed: {sanitize_output(str(e))}"
+
+
+# Windows Requirements Check
+if platform.system() == "Windows":
+    logger.info("Running on Windows - Please ensure:")
+    logger.info("  ✓ Docker Desktop is installed and running")
+    logger.info("  ✓ Docker daemon is accessible from PowerShell/CMD")
+    logger.info("  ✓ WSL2 backend is recommended for Docker Desktop")
 
 # Initialize MCP server
 mcp = FastMCP(
@@ -157,40 +201,65 @@ KALI_CONTAINER = "kali-mcp-pentest"
 def ensure_kali_container() -> str:
     """Ensure privileged Kali container is running and tools are installed"""
     try:
-        # Check if container is running
-        result = subprocess.run(
-            ["docker", "ps", "-q", "-f", f"name={KALI_CONTAINER}"],
-            capture_output=True,
-            text=True,
-            check=False
-        )
+        ready, reason = docker_daemon_ready()
+        if not ready:
+            raise RuntimeError(reason)
+
+        try:
+            # Check if container is running
+            result = subprocess.run(
+                ["docker", "ps", "-q", "-f", f"name={KALI_CONTAINER}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10
+            )
+            
+            if result.stdout.strip():
+                logger.info(f"Container {KALI_CONTAINER} is running")
+                return result.stdout.strip()
+        except subprocess.TimeoutExpired:
+            logger.warning("Docker ps command timed out")
+        except Exception as e:
+            logger.warning(f"Error checking if container is running: {e}")
         
-        if result.stdout.strip():
-            logger.info(f"Container {KALI_CONTAINER} is running")
-            return result.stdout.strip()
-        
-        # Check if container exists but is stopped
-        result = subprocess.run(
-            ["docker", "ps", "-a", "-q", "-f", f"name={KALI_CONTAINER}"],
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        
-        if result.stdout.strip():
-            logger.info(f"Starting existing container {KALI_CONTAINER}")
-            subprocess.run(["docker", "start", KALI_CONTAINER], check=True)
-            return result.stdout.strip()
+        try:
+            # Check if container exists but is stopped
+            result = subprocess.run(
+                ["docker", "ps", "-a", "-q", "-f", f"name={KALI_CONTAINER}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10
+            )
+            
+            if result.stdout.strip():
+                logger.info(f"Starting existing container {KALI_CONTAINER}")
+                subprocess.run(
+                    ["docker", "start", KALI_CONTAINER],
+                    capture_output=True,
+                    timeout=30,
+                    check=True
+                )
+                return result.stdout.strip()
+        except subprocess.TimeoutExpired:
+            logger.warning("Docker start command timed out")
+        except Exception as e:
+            logger.warning(f"Error starting container: {e}")
         
         # Create new privileged container
         logger.info(f"Creating new privileged Kali container: {KALI_CONTAINER}")
         
-        # Create pentest network if it doesn't exist
-        subprocess.run(
-            ["docker", "network", "create", "pentest-net"],
-            capture_output=True,
-            check=False
-        )
+        try:
+            # Create pentest network if it doesn't exist
+            subprocess.run(
+                ["docker", "network", "create", "pentest-net"],
+                capture_output=True,
+                check=False,
+                timeout=10
+            )
+        except Exception as e:
+            logger.warning(f"Could not create network: {e}")
         
         create_cmd = [
             "docker", "run", "-d",
@@ -199,64 +268,86 @@ def ensure_kali_container() -> str:
             "--cap-add", "ALL",       # All Linux capabilities
             "--network", "pentest-net",  # Custom network for container-to-container
             KALI_IMAGE,
-            "tail", "-f", "/dev/null"
+            "sleep", "infinity"       # Keep container running indefinitely (cross-platform alternative to tail -f /dev/null)
         ]
         
-        result = subprocess.run(create_cmd, capture_output=True, text=True, check=True)
+        result = subprocess.run(
+            create_cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60
+        )
         container_id = result.stdout.strip()
         
         logger.info("Installing Kali security tools (takes 2-5 minutes on first run)...")
         
-        # Install essential tools
+        # Install essential tools with output suppressed to avoid JSON encoding issues
         install_cmd = [
             "docker", "exec", container_id,
             "bash", "-c",
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y kali-linux-headless"
+            "apt-get update >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y kali-linux-headless >/dev/null 2>&1"
         ]
         
-        subprocess.run(install_cmd, check=True, timeout=600)
+        try:
+            result = subprocess.run(install_cmd, check=True, timeout=600, capture_output=True)
+            logger.info("✅ Kali container ready with security tools installed!")
+        except subprocess.TimeoutExpired:
+            logger.warning("⚠️  Tool installation is still running (may continue in background)")
+        except Exception as e:
+            logger.warning(f"⚠️  Tool installation had issues but container is usable: {e}")
         
-        logger.info("✅ Kali container ready with security tools installed!")
         return container_id
         
     except subprocess.CalledProcessError as e:
-        logger.error(f"Failed to setup container: {e}")
-        raise
-    except subprocess.TimeoutExpired:
-        logger.error("Tool installation timed out")
+        logger.error(f"Docker command failed: {e.stderr if e.stderr else e}")
+        raise RuntimeError(f"Failed to setup container: {e}")
+    except FileNotFoundError:
+        logger.error("Docker command not found - is Docker installed and in PATH?")
+        raise RuntimeError("Docker not found - please install Docker Desktop")
+    except Exception as e:
+        logger.error(f"Unexpected error setting up container: {e}", exc_info=True)
         raise
 
 
 def run_in_kali(command: list[str], timeout: int = 300) -> dict[str, Any]:
     """Execute command in the privileged Kali container"""
     try:
-        container_id = ensure_kali_container()
+        try:
+            container_id = ensure_kali_container()
+        except Exception as e:
+            logger.error(f"Failed to ensure Kali container: {e}", exc_info=True)
+            return {
+                "success": False,
+                "error": f"Failed to ensure container: {str(e)}"
+            }
         
         logger.info(f"Executing in Kali: {' '.join(command)}")
         
         exec_cmd = ["docker", "exec", container_id] + command
         
-        result = subprocess.run(
-            exec_cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout
-        )
+        try:
+            result = subprocess.run(
+                exec_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout
+            )
+            
+            return {
+                "success": result.returncode == 0,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "return_code": result.returncode
+            }
+        except subprocess.TimeoutExpired as te:
+            return {
+                "success": False,
+                "error": f"Command timed out after {timeout} seconds"
+            }
         
-        return {
-            "success": result.returncode == 0,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "return_code": result.returncode
-        }
-        
-    except subprocess.TimeoutExpired:
-        return {
-            "success": False,
-            "error": f"Command timed out after {timeout} seconds"
-        }
     except Exception as e:
-        logger.error(f"Error executing command: {e}")
+        logger.error(f"Error executing command: {e}", exc_info=True)
         return {
             "success": False,
             "error": str(e)
@@ -271,31 +362,57 @@ def check_container_permissions() -> str:
     Returns:
         Privilege information
     """
-    
-    result = run_in_kali(["id"], timeout=5)
-    
-    output = "🔍 Container Privilege Check:\n\n"
-    
-    if result["success"]:
-        output += f"User info:\n{result['stdout']}\n"
+    try:
+        ready, reason = docker_daemon_ready()
+        if not ready:
+            return (
+                "❌ Docker is not ready.\n"
+                f"Details: {reason}\n\n"
+                "Start Docker Desktop, wait until it says 'Engine running', then retry."
+            )
+
+        # Fast path: avoid long initialization during a health check-style call.
+        ps = subprocess.run(
+            ["docker", "ps", "-q", "-f", f"name={KALI_CONTAINER}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=8,
+        )
+        if not ps.stdout.strip():
+            return (
+                "⚠️ Kali container is not running yet.\n"
+                "The server starts it automatically on first scan call, but the first run can take several minutes.\n\n"
+                "Use a scan tool once and wait, or run manually:\n"
+                f"docker run -d --name {KALI_CONTAINER} --privileged --cap-add ALL --network pentest-net {KALI_IMAGE} sleep infinity"
+            )
+
+        result = run_in_kali(["id"], timeout=5)
         
-        if "uid=0(root)" in result['stdout']:
-            output += "✅ Running as root - full privileges available\n"
-        else:
-            output += "⚠️ Not running as root\n"
-    
-    # Check nmap availability
-    result = run_in_kali(["which", "nmap"], timeout=5)
-    if result["success"]:
-        output += f"\n📍 Nmap: {result['stdout'].strip()}\n"
-    
-    # Test nmap can actually run
-    result = run_in_kali(["nmap", "--version"], timeout=5)
-    if result["success"]:
-        version_line = result['stdout'].split('\n')[0]
-        output += f"✅ {version_line}\n"
-    
-    return output
+        output = "🔍 Container Privilege Check:\n\n"
+        
+        if result["success"]:
+            output += f"User info:\n{sanitize_output(result['stdout'])}\n"
+            
+            if "uid=0(root)" in result['stdout']:
+                output += "✅ Running as root - full privileges available\n"
+            else:
+                output += "⚠️ Not running as root\n"
+        
+        # Check nmap availability
+        result = run_in_kali(["which", "nmap"], timeout=5)
+        if result["success"]:
+            output += f"\n📍 Nmap: {sanitize_output(result['stdout'].strip())}\n"
+        
+        # Test nmap can actually run
+        result = run_in_kali(["nmap", "--version"], timeout=5)
+        if result["success"]:
+            version_line = result['stdout'].split('\n')[0]
+            output += f"✅ {sanitize_output(version_line)}\n"
+        
+        return sanitize_output(output)
+    except Exception as e:
+        return f"❌ Error: {str(e)}"
 
 
 @mcp.tool()
@@ -316,7 +433,7 @@ def nmap_scan(
         Scan results from nmap
     
     Special targets:
-    - 'host.docker.internal' - scan services on your Mac host
+    - 'host.docker.internal' - scan services on your Windows host
     - Container names (e.g., 'dvwa-test') - scan other Docker containers on pentest-net
     
     IMPORTANT: Only scan systems you own or have permission to test!
@@ -339,19 +456,19 @@ def nmap_scan(
     result = run_in_kali(command, timeout=600)
     
     if result["success"]:
-        output = f"✅ Nmap scan completed successfully!\n\n{result['stdout']}"
+        output = f"✅ Nmap scan completed successfully!\n\n{sanitize_output(result['stdout'])}"
         if result['stderr']:
-            output += f"\n\n📋 Additional info:\n{result['stderr']}"
-        return output
+            output += f"\n\n📋 Additional info:\n{sanitize_output(result['stderr'])}"
+        return sanitize_output(output)
     else:
         error = result.get('error') or result.get('stderr', 'Unknown error')
-        return f"❌ Nmap scan failed:\n{error}\n\nStdout:\n{result.get('stdout', 'No output')}"
+        return f"❌ Nmap scan failed:\n{sanitize_output(error)}\n\nStdout:\n{sanitize_output(result.get('stdout', 'No output'))}"
 
 
 @mcp.tool()
 def scan_host_service(port: int, scan_type: str = "version") -> str:
     """
-    Scan a service running on your Mac host machine.
+    Scan a service running on your Windows host machine connected via Docker Desktop.
     
     Args:
         port: Port number to scan on the host (e.g., 8080)
@@ -360,7 +477,7 @@ def scan_host_service(port: int, scan_type: str = "version") -> str:
     Returns:
         Scan results from nmap
     
-    This uses 'host.docker.internal' which Docker provides to access your Mac from inside containers.
+    This uses 'host.docker.internal' which Docker Desktop provides to access your Windows host from inside containers.
     IMPORTANT: Only scan services you own!
     """
     
@@ -377,13 +494,13 @@ def scan_host_service(port: int, scan_type: str = "version") -> str:
     result = run_in_kali(command, timeout=600)
     
     if result["success"]:
-        output = f"✅ Scan of host port {port} completed!\n\n{result['stdout']}"
+        output = f"✅ Scan of host port {port} completed!\n\n{sanitize_output(result['stdout'])}"
         if result['stderr']:
-            output += f"\n\n📋 Additional info:\n{result['stderr']}"
-        return output
+            output += f"\n\n📋 Additional info:\n{sanitize_output(result['stderr'])}"
+        return sanitize_output(output)
     else:
         error = result.get('error') or result.get('stderr', 'Unknown error')
-        return f"❌ Scan failed:\n{error}"
+        return f"❌ Scan failed:\n{sanitize_output(error)}"
 
 
 @mcp.tool()
@@ -409,10 +526,10 @@ def nikto_scan(target: str, port: int = 80, ssl: bool = False) -> str:
     result = run_in_kali(command, timeout=900)
     
     if result["success"]:
-        return f"✅ Nikto scan completed:\n\n{result['stdout']}"
+        return f"✅ Nikto scan completed:\n\n{sanitize_output(result['stdout'])}"
     else:
         error = result.get('error') or result.get('stderr', 'Unknown error')
-        return f"❌ Nikto scan failed:\n{error}"
+        return f"❌ Nikto scan failed:\n{sanitize_output(error)}"
 
 
 @mcp.tool()
@@ -432,10 +549,10 @@ def whatweb_scan(target: str, aggression: int = 1) -> str:
     result = run_in_kali(command, timeout=300)
     
     if result["success"]:
-        return f"✅ WhatWeb scan completed:\n\n{result['stdout']}"
+        return f"✅ WhatWeb scan completed:\n\n{sanitize_output(result['stdout'])}"
     else:
         error = result.get('error') or result.get('stderr', 'Unknown error')
-        return f"❌ WhatWeb scan failed:\n{error}"
+        return f"❌ WhatWeb scan failed:\n{sanitize_output(error)}"
 
 
 @mcp.tool()
@@ -462,11 +579,10 @@ def sqlmap_scan(url: str, method: str = "GET", data: str = "") -> str:
     result = run_in_kali(command, timeout=600)
     
     if result["success"]:
-        return f"✅ SQLmap scan completed:\n\n{result['stdout']}"
+        return f"✅ SQLmap scan completed:\n\n{sanitize_output(result['stdout'])}"
     else:
         error = result.get('error') or result.get('stderr', 'Unknown error')
-        return f"❌ SQLmap scan failed:\n{error}"
-
+        return f"❌ SQLmap scan failed:\n{sanitize_output(error)}"
 
 @mcp.tool()
 def run_custom_command(command: str, timeout: int = 300) -> str:
@@ -486,13 +602,13 @@ def run_custom_command(command: str, timeout: int = 300) -> str:
     result = run_in_kali(["bash", "-c", command], timeout=timeout)
     
     if result["success"]:
-        output = f"✅ Command executed:\n\n{result['stdout']}"
+        output = f"✅ Command executed:\n\n{sanitize_output(result['stdout'])}"
         if result['stderr']:
-            output += f"\n\nStderr:\n{result['stderr']}"
-        return output
+            output += f"\n\nStderr:\n{sanitize_output(result['stderr'])}"
+        return sanitize_output(output)
     else:
         error = result.get('error') or result.get('stderr', 'Unknown error')
-        return f"❌ Command failed:\n{error}"
+        return f"❌ Command failed:\n{sanitize_output(error)}"
 
 
 @mcp.tool()
@@ -517,7 +633,7 @@ def get_container_ip(container_name: str) -> str:
         
         ip = result.stdout.strip()
         if ip:
-            return f"✅ Container '{container_name}' IP: {ip}\n\nYou can now scan this IP with nmap."
+            return f"✅ Container '{container_name}' IP: {sanitize_output(ip)}\n\nYou can now scan this IP with nmap."
         else:
             return f"❌ Could not find IP for container '{container_name}'"
             
@@ -587,23 +703,16 @@ def cleanup_kali_container() -> str:
 
 
 if __name__ == "__main__":
-    logger.info("🚀 Starting Kali Linux MCP Server (Host-based)")
-    logger.info(f"📍 Running on host as UID: {os.geteuid()}")
+    logger.info("🚀 Starting Kali Linux MCP Server (Windows Host)")
+    logger.info(f"💻 Platform: {platform.system()} {platform.release()}")
+    logger.info(f"👤 User: {os.getenv('USERNAME', 'unknown')}")
     logger.info("🐳 Will manage privileged Kali Docker container")
     logger.info("⚠️  For authorized security testing only")
     
     mcp.run(transport="stdio")
 ```
 
-Save and exit (Ctrl+X, Y, Enter).
-
-Make it executable:
-
-```bash
-chmod +x server.py
-```
-
-**Why:** The MCP server runs on your Mac (not in Docker) so it can spawn privileged containers without restrictions. It communicates with Claude via stdio (standard input/output).
+**Why:** The MCP server runs on your Windows (not in Docker) so it can spawn privileged containers without restrictions. It communicates with Claude via stdio (standard input/output).
 
 ---
 
@@ -611,9 +720,7 @@ chmod +x server.py
 
 Edit Claude's configuration file:
 
-```bash
-nano ~/Library/Application\ Support/Claude/claude_desktop_config.json
-```
+Open Claude desktop -> Settings -> Developer -> Edit config
 
 Replace the entire contents with:
 
@@ -621,23 +728,15 @@ Replace the entire contents with:
 {
   "mcpServers": {
     "kali-security-tools": {
-      "command": "/Users/YOUR_USERNAME/kali-mcp-server/venv/bin/python",
+      "command": "path-to/kali-mcp-server/venv/bin/python",
       "args": [
-        "/Users/YOUR_USERNAME/kali-mcp-server/server.py"
+        "path-to/kali-mcp-server/server.py"
       ]
     }
   }
 }
 ```
 
-**⚠️ IMPORTANT:** Replace `YOUR_USERNAME` with your actual macOS username!
-
-To find your username:
-```bash
-whoami
-```
-
-Save and exit (Ctrl+X, Y, Enter).
 
 **Why:** This tells Claude Desktop how to launch your MCP server when it starts up.
 
@@ -649,14 +748,15 @@ Before connecting to Claude, verify the server works:
 
 ```bash
 cd ~/kali-mcp-server
-source venv/bin/activate
+venv\Scripts\activate
 python server.py
 ```
 
 You should see:
 ```
-🚀 Starting Kali Linux MCP Server (Host-based)
-📍 Running on host as UID: 501
+🚀 Starting Kali Linux MCP Server (Windows Host)
+📍 Platform: Windows (yourOS)
+ User: your-user
 🐳 Will manage privileged Kali Docker container
 ⚠️  For authorized security testing only
 ... (FastMCP banner)
@@ -725,7 +825,7 @@ In Claude Desktop, try these prompts:
 
 #### **Test 2: Scan Host Service**
 ```
-"Use scan_host_service to check what's running on port 8080 on my Mac"
+"Use scan_host_service to check what's running on port 8080 on my Windows"
 ```
 
 **Expected:** Should detect the DVWA web server running on Apache.
@@ -758,7 +858,7 @@ In Claude Desktop, try these prompts:
 ### **How It Works**
 
 1. **Claude Desktop** starts and launches your `server.py` script
-2. **Your MCP server** runs on your Mac with full host privileges
+2. **Your MCP server** runs on your Windows with full host privileges
 3. When Claude calls a tool, the server:
    - Checks if Kali container exists (creates if needed)
    - Installs tools on first run (cached for subsequent runs)
@@ -772,7 +872,7 @@ In Claude Desktop, try these prompts:
 ### **Network Architecture**
 
 ```
-Your Mac (host.docker.internal)
+Your Windows (host.docker.internal)
   ├─ Port 8080 → DVWA Container
   │   └─ On pentest-net network
   │
@@ -783,10 +883,10 @@ Your Mac (host.docker.internal)
 
 ### **Why This Architecture?**
 
-- **Security**: Tools run in isolated container, not directly on your Mac
+- **Security**: Tools run in isolated container, not directly on your Windows
 - **Flexibility**: Full root privileges for all security tools
 - **Clean**: Easy to destroy and recreate containers
-- **Compatible**: Works with Docker Desktop's restrictions on macOS
+- **Compatible**: Works with Docker Desktop's restrictions on Windows
 
 ---
 
@@ -991,7 +1091,7 @@ ls -la ~/kali-mcp-server/venv/bin/python
 
 # Test server manually
 cd ~/kali-mcp-server
-source venv/bin/activate
+venv\Scripts\activate
 python server.py
 ```
 
